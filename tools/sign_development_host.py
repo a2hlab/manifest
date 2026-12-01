@@ -22,7 +22,10 @@ def check_signable(module, report, managed=False):
     bundle = module['app']['bundleName']
     if managed:
         record = report.get('managed_bundle') or {}
-        if (record.get('package') != bundle or record.get('changed') != ['module.json'] or
+        # module.json always; the app's own home-screen name (resources.index) and icon may follow (11-30).
+        changed = record.get('changed') or []
+        if (record.get('package') != bundle or not changed or changed[0] != 'module.json'
+                or not set(changed) <= {'module.json', 'resources.index', 'icon'} or
                 module['module'].get('description') != MANAGED_DESCRIPTION):
             raise ValueError('Not a managed bundle made from a source Westlake host HAP')
     elif not bundle.startswith('org.westlake.'):

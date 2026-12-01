@@ -17,6 +17,9 @@ The bundle keeps the host's program and resources unchanged; only module.json ch
   for RECORD_AUDIO, the location ones for ACCESS_FINE/COARSE_LOCATION. A development-signed bundle
   gets no restricted ACLs.
 
+With --label and --icon (apk_identity.py reads both from the APK), resources.index also changes: app_name becomes
+the app's own name, and a media resource app_icon is added for its icon, which module.json names (icon and iconId)
+for the app and the ability. Without them every managed app showed the host's name and OH's default icon.
 The output directory holds imehost-unsigned.hap and artifacts.json. sign_development_host.py signs
 them with --managed.
 """
@@ -42,6 +45,64 @@ HAP = 'imehost-unsigned.hap'
 # stricter, so every Android package fits.
 BUNDLE_NAME = re.compile(r'[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+')
 CLASS_NAME = re.compile(r'[a-zA-Z_][a-zA-Z0-9_$]*(\.[a-zA-Z_][a-zA-Z0-9_$]*)+')
+
+
+
+# restool resource types (OH ResType): STRING 9, MEDIA 19, PROF 20.
+RES_STRING, RES_MEDIA = 9, 19
+ICON_NAME = 'app_icon'
+
+
+def _read_index(data):
+    """The records of a restool resources.index: [(id, type, value bytes, name bytes)], and its 128-byte header."""
+    import struct
+    header = data[:128]
+    if data[136:140] != b'KEYS':
+        raise ValueError('Unknown resources.index layout')
+    idss = struct.unpack_from('<I', data, 140)[0]
+    if data[idss:idss + 4] != b'IDSS':
+        raise ValueError('Unknown resources.index layout (IDSS)')
+    count = struct.unpack_from('<I', data, idss + 4)[0]
+    records = []
+    for i in range(count):
+        rid, off = struct.unpack_from('<II', data, idss + 8 + 8 * i)
+        size, rtype, rid2 = struct.unpack_from('<III', data, off)
+        vlen = struct.unpack_from('<H', data, off + 12)[0]
+        value = data[off + 14:off + 14 + vlen]
+        nlen = struct.unpack_from('<H', data, off + 14 + vlen)[0]
+        name = data[off + 16 + vlen:off + 16 + vlen + nlen]
+        records.append([rid, rtype, value, name])
+    return header, records
+
+
+def _write_index(header, records):
+    import struct
+    idss = 128 + 20
+    body_start = idss + 8 + 8 * len(records)
+    body, pairs, off = b'', b'', body_start
+    for rid, rtype, value, name in records:
+        rec = struct.pack('<II', rtype, rid) + struct.pack('<H', len(value)) + value + struct.pack('<H', len(name)) + name
+        pairs += struct.pack('<II', rid, off)
+        body += struct.pack('<I', len(rec)) + rec
+        off += 4 + len(rec)
+    total = body_start + len(body)
+    keys = struct.pack('<II', total, 1) + b'KEYS' + struct.pack('<II', idss, 0)
+    return header + keys + b'IDSS' + struct.pack('<I', len(records)) + pairs + body
+
+
+def app_identity_index(data, label, icon):
+    """resources.index with the app's own name for app_name and, with an icon, a media resource app_icon."""
+    header, records = _read_index(data)
+    if label:
+        for r in records:
+            if r[3] == b'app_name\0':
+                r[2] = label.encode('utf-8') + b'\0'
+    icon_id = None
+    if icon:
+        icon_id = max(r[0] for r in records) + 1
+        records.append([icon_id, RES_MEDIA, ('entry/resources/base/media/%s.png' % ICON_NAME).encode() + b'\0',
+                        ICON_NAME.encode() + b'\0'])
+    return _write_index(header, records), icon_id
 
 
 def digest(path):
@@ -84,7 +145,7 @@ def managed_module(module, package, activity, android_permissions=()):
     return result
 
 
-def make_bundle(host_build, out, package, activity, android_permissions=()):
+def make_bundle(host_build, out, package, activity, android_permissions=(), label=None, icon=None):
     host_build, out = Path(host_build), Path(out)
     if out.exists():
         raise ValueError('--out must be new')
@@ -95,13 +156,28 @@ def make_bundle(host_build, out, package, activity, android_permissions=()):
     out.mkdir(parents=True)
     hap = out / HAP
     with zipfile.ZipFile(source) as archive, zipfile.ZipFile(hap, 'w') as bundle:
+        icon_id = app_identity_index(archive.read('resources.index'), label, icon)[1] if icon else None
         for info in archive.infolist():
             data = archive.read(info.filename)
             if info.filename == 'module.json':
-                data = json.dumps(managed_module(json.loads(data), package, activity, android_permissions), indent=4).encode()
+                module = managed_module(json.loads(data), package, activity, android_permissions)
+                if icon:
+                    # The launcher shows the app's own icon (the host's has none: OH's default puzzle piece).
+                    module['app']['icon'] = '$media:' + ICON_NAME
+                    module['module']['abilities'][0]['icon'] = '$media:' + ICON_NAME
+                    # OH reads the numeric id the packaging tool records beside the reference (as labelId).
+                    module['app']['iconId'] = icon_id
+                    module['module']['abilities'][0]['iconId'] = icon_id
+                data = json.dumps(module, indent=4).encode()
+            elif info.filename == 'resources.index' and (label or icon):
+                # The app's own name (the host's app_name was "Westlake IME host" for every app) and its icon.
+                data, _ = app_identity_index(data, label, icon)
             bundle.writestr(info, data)
+        if icon:
+            bundle.writestr('resources/base/media/%s.png' % ICON_NAME, Path(icon).read_bytes())
     record = {'artifacts': {HAP: {'sha256': digest(hap)}}, 'errors': [],
-              'managed_bundle': {'package': package, 'activity': activity, 'changed': ['module.json'],
+              'managed_bundle': {'package': package, 'activity': activity, 'changed': ['module.json'] + (['resources.index'] if (label or icon) else []) + (['icon'] if icon else []),
+                                 'label': label,
                                  'source_host_hap_sha256': digest(source),
                                  'source_host_build_sha256': digest(host_build / 'artifacts.json')}}
     (out / 'artifacts.json').write_text(json.dumps(record, indent=2) + '\n')
@@ -117,8 +193,11 @@ def main():
     parser.add_argument('--out', type=Path, required=True, help='a new directory')
     parser.add_argument('--android-permission', action='append', default=[],
                         help="an Android permission the APK requests; repeat (keeps the host's OH counterpart)")
+    parser.add_argument('--label', help="the app's name on the home screen (its Android application label)")
+    parser.add_argument('--icon', type=Path, help="the app's launcher icon as a PNG")
     args = parser.parse_args()
-    record = make_bundle(args.host_build, args.out, args.package, args.activity, args.android_permission)
+    record = make_bundle(args.host_build, args.out, args.package, args.activity, args.android_permission,
+                         args.label, args.icon)
     print('MANAGED_BUNDLE', args.package, record['artifacts'][HAP]['sha256'])
 
 
