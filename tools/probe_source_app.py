@@ -1304,6 +1304,12 @@ def main():
     if cached:
         state['input_cache'] = stage_from_cache(cached, runtime, stage, link=args.input_cache_link)
         save()
+    # The app's native libraries are 0755, as Android's package manager installs them: they arrived with the PC
+    # copies' 0644, and a library the app runs as a program (Crashpad's libcrashpad_handler.so, through execve)
+    # was refused.
+    own_libraries = sorted(n for n in app['native_libraries'] if n in app_files and n not in installed_apks)
+    for start in range(0, len(own_libraries), 24):
+        shell('cd ' + runtime + ' && chmod 755 ' + ' '.join(shlex.quote(n) for n in own_libraries[start:start + 24]))
     expected_app = {runtime + '/' + n: e['sha256'] for n, e in app_files.items() if n not in installed_apks}
     expected_app.update({runtime + '/' + n: digest(p) for n, p in oat_files.items()})
     if hashes(sorted(expected_app)) != expected_app:
