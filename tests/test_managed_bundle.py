@@ -135,3 +135,66 @@ class ManagedBundleTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def restool_index(records):
+    """A restool resources.index with these (id, type, value, name) string records."""
+    return make_managed_bundle._write_index(b'Restool 4.105'.ljust(128, b'\0'),
+                                            [[i, t, v.encode() + b'\0', n.encode() + b'\0'] for i, t, v, n in records])
+
+
+class AppIdentityTest(unittest.TestCase):
+    """--label and --icon: the app's own name and icon on the home screen."""
+    setUp = ManagedBundleTest.setUp
+    tearDown = ManagedBundleTest.tearDown
+    make = ManagedBundleTest.make
+
+    def write_host(self, module):
+        module = json.loads(json.dumps(module))
+        module['app']['label'] = '$string:app_name'
+        module['app']['icon'] = ''
+        module['module']['abilities'][0]['label'] = '$string:app_name'
+        hap = self.host / make_managed_bundle.HAP
+        index = restool_index([(0x01000000, 9, 'Westlake IME host', 'app_name'),
+                               (0x01000001, 20, 'entry/resources/base/profile/main_pages.json', 'main_pages')])
+        with zipfile.ZipFile(hap, 'w') as archive:
+            archive.writestr('module.json', json.dumps(module))
+            archive.writestr('ets/modules.abc', b'program')
+            archive.writestr('resources.index', index)
+        sha = hashlib.sha256(hap.read_bytes()).hexdigest()
+        (self.host / 'artifacts.json').write_text(json.dumps(
+            {'artifacts': {make_managed_bundle.HAP: {'sha256': sha}}, 'errors': []}))
+
+    def test_index_round_trip(self):
+        data = restool_index([(0x01000000, 9, 'Westlake IME host', 'app_name')])
+        header, records = make_managed_bundle._read_index(data)
+        self.assertEqual(make_managed_bundle._write_index(header, records), data)
+
+    def test_app_name_and_icon(self):
+        icon = self.root / 'icon.png'
+        icon.write_bytes(b'\x89PNG fake')
+        out = self.root / 'named'
+        report = make_managed_bundle.make_bundle(self.host, out, PACKAGE, ACTIVITY, (), 'Telegram X', icon)
+        with zipfile.ZipFile(out / make_managed_bundle.HAP) as archive:
+            module = json.loads(archive.read('module.json'))
+            _, records = make_managed_bundle._read_index(archive.read('resources.index'))
+            self.assertEqual(archive.read('resources/base/media/app_icon.png'), b'\x89PNG fake')
+        names = {r[3]: r for r in records}
+        self.assertEqual(names[b'app_name\0'][2], b'Telegram X\0')
+        media = names[b'app_icon\0']
+        self.assertEqual(media[1], make_managed_bundle.RES_MEDIA)
+        self.assertEqual(media[2], b'entry/resources/base/media/app_icon.png\0')
+        for owner in (module['app'], module['module']['abilities'][0]):
+            self.assertEqual(owner['icon'], '$media:app_icon')
+            self.assertEqual(owner['iconId'], media[0])
+        self.assertEqual(report['managed_bundle']['changed'], ['module.json', 'resources.index', 'icon'])
+        check_signable(module, report, managed=True)
+
+    def test_signer_refuses_other_changes(self):
+        report, _ = self.make()
+        report['managed_bundle']['changed'] = ['module.json', 'ets/modules.abc']
+        module = make_managed_bundle.managed_module(HOST_MODULE, PACKAGE, ACTIVITY)
+        module['app']['bundleName'] = PACKAGE
+        with self.assertRaises(ValueError):
+            check_signable(module, report, managed=True)
+
